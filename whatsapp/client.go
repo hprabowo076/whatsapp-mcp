@@ -183,6 +183,13 @@ func (c *Client) IsLoggedIn() bool {
 	return c.wa.Store.ID != nil
 }
 
+// IsConnected reports whether the websocket to WhatsApp is currently up.
+// IsLoggedIn stays true while the socket is down (e.g. after a 405 Client
+// outdated, which whatsmeow does not retry), so health checks need both.
+func (c *Client) IsConnected() bool {
+	return c.wa.IsConnected()
+}
+
 // Connect establishes a connection to WhatsApp.
 func (c *Client) Connect() error {
 	return c.wa.Connect()
