@@ -16,6 +16,10 @@ import (
 	"whatsapp-mcp/storage"
 )
 
+// lateOpenerWindow bounds IsLateCustomerOpener: the greeting and the late customer message are stored seconds
+// apart; anything older is a history sync or an old chat, never this race.
+const lateOpenerWindow = 10 * time.Minute
+
 // eventHandler processes all WhatsApp events from the client.
 func (c *Client) eventHandler(evt any) {
 	switch v := evt.(type) {
@@ -479,7 +483,19 @@ func (c *Client) handleMessage(evt *events.Message) {
 		if err != nil {
 			c.log.Errorf("Failed to check first-message status for chat %s: %v", normalizedChatJID, err)
 		} else if !isFirst {
-			return
+			// The customer's first message can be stored AFTER the phone's auto-greeting (decrypt retry);
+			// the greeting took the first-message webhook as `message.sent`, so emit this one too.
+			if data.IsFromMe {
+				return
+			}
+			late, lerr := c.store.IsLateCustomerOpener(normalizedChatJID, data.MessageID, lateOpenerWindow)
+			if lerr != nil || !late {
+				if lerr != nil {
+					c.log.Errorf("Failed to check late-opener status for chat %s: %v", normalizedChatJID, lerr)
+				}
+				return
+			}
+			c.log.Infof("Late customer opener in chat %s (stored after an auto-reply) — emitting webhook", normalizedChatJID)
 		}
 
 		// Get chat names for context

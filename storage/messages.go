@@ -390,6 +390,30 @@ func (s *MessageStore) scanMessages(rows *sql.Rows) ([]Message, error) {
 	return messages, rows.Err()
 }
 
+// IsLateCustomerOpener returns true when inbound message msgID is the chat's ONLY inbound message, was SENT
+// (WhatsApp timestamp) no later than every outbound message there, and it and every outbound row were stored
+// within `window`. That is the phone's auto-greeting stored BEFORE a late-decrypted customer message (an
+// "Unavailable message" retry): IsFirstMessageInChat saw only the greeting, so the customer-opened chat never
+// reached the webhook (Bani, 2026-10-17 and 10-19). A chat CS opened (an outbound sent earlier) stays out.
+func (s *MessageStore) IsLateCustomerOpener(chatJID, msgID string, window time.Duration) (bool, error) {
+	since := fmt.Sprintf("-%d seconds", int(window.Seconds()))
+	var self, inbound, outbound, disqualifying int
+	err := s.db.QueryRow(`
+		SELECT
+		  (SELECT COUNT(*) FROM messages WHERE id = ? AND chat_jid = ? AND is_from_me = 0 AND created_at >= datetime('now', ?)),
+		  (SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND is_from_me = 0),
+		  (SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND is_from_me = 1),
+		  (SELECT COUNT(*) FROM messages o JOIN messages f ON f.id = ?
+		    WHERE o.chat_jid = ? AND o.is_from_me = 1
+		      AND (o.timestamp < f.timestamp OR o.created_at < datetime('now', ?)))`,
+		msgID, chatJID, since, chatJID, chatJID, msgID, chatJID, since,
+	).Scan(&self, &inbound, &outbound, &disqualifying)
+	if err != nil {
+		return false, err
+	}
+	return self == 1 && inbound == 1 && outbound >= 1 && disqualifying == 0, nil
+}
+
 // IsFirstMessageInChat returns true when the given chat has exactly one
 // message stored (either direction) — meaning this is the very first
 // interaction with that number. Used to gate webhook delivery to new chats only.
