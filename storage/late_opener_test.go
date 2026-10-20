@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -27,7 +29,7 @@ func TestIsLateCustomerOpener(t *testing.T) {
 	}
 	check := func(name, chat, id string, want bool) {
 		t.Helper()
-		got, err := store.IsLateCustomerOpener(chat, id, 10*time.Minute)
+		got, err := store.IsLateCustomerOpener(context.Background(), chat, id, 10*time.Minute, now)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -77,4 +79,91 @@ func TestIsLateCustomerOpener(t *testing.T) {
 
 	// An outbound id passed in: never.
 	check("outbound id", "c1@s.whatsapp.net", "g1", false)
+
+	// 10-19 12:00 (…5806): the greeting is stamped BEFORE the customer's message — 1 s live, up to 5 s seen.
+	insert("g9", "c9@s.whatsapp.net", true, sent-1, at(-3*time.Second))
+	insert("m9", "c9@s.whatsapp.net", false, sent, at(-1*time.Second))
+	check("greeting sent 1 s before the customer", "c9@s.whatsapp.net", "m9", true)
+
+	insert("g10", "c10@s.whatsapp.net", true, sent-10, at(-3*time.Second))
+	insert("m10", "c10@s.whatsapp.net", false, sent, at(-1*time.Second))
+	check("greeting sent exactly greetingLeadTolerance before", "c10@s.whatsapp.net", "m10", true)
+
+	insert("g11", "c11@s.whatsapp.net", true, sent-11, at(-3*time.Second))
+	insert("m11", "c11@s.whatsapp.net", false, sent, at(-1*time.Second))
+	check("outbound sent 11 s before: CS opened it", "c11@s.whatsapp.net", "m11", false)
+
+	// Size cap: a multi-part greeting up to lateOpenerMaxRows rows in total still counts; one more row does not.
+	for i := 0; i < lateOpenerMaxRows-1; i++ {
+		insert(fmt.Sprintf("g12-%d", i), "c12@s.whatsapp.net", true, sent, at(-3*time.Second))
+	}
+	insert("m12", "c12@s.whatsapp.net", false, sent, at(-1*time.Second))
+	check("chat of exactly lateOpenerMaxRows rows", "c12@s.whatsapp.net", "m12", true)
+	for i := 0; i < lateOpenerMaxRows; i++ {
+		insert(fmt.Sprintf("g13-%d", i), "c13@s.whatsapp.net", true, sent, at(-3*time.Second))
+	}
+	insert("m13", "c13@s.whatsapp.net", false, sent, at(-1*time.Second))
+	check("chat of lateOpenerMaxRows+1 rows", "c13@s.whatsapp.net", "m13", false)
+}
+
+// The window is measured from the caller's `now`, not SQLite's clock: a replay can judge a past message as of the
+// moment it was stored.
+func TestIsLateCustomerOpenerUsesCallerNow(t *testing.T) {
+	db, store := setupTestDB(t)
+	defer db.Close()
+	past := time.Date(2026, 10, 19, 5, 0, 33, 0, time.UTC)
+	stored := past.Format("2006-01-02 15:04:05")
+	for _, q := range []string{
+		`INSERT INTO chats (jid, push_name, contact_name, last_message_time, is_group) VALUES ('p@s.whatsapp.net','T','T',0,0)`,
+		fmt.Sprintf(`INSERT INTO messages (id, chat_jid, sender_jid, text, timestamp, is_from_me, message_type, created_at)
+			VALUES ('pg','p@s.whatsapp.net','p@s.whatsapp.net','x',%d,1,'text','%s')`, past.Unix()-1, stored),
+		fmt.Sprintf(`INSERT INTO messages (id, chat_jid, sender_jid, text, timestamp, is_from_me, message_type, created_at)
+			VALUES ('pm','p@s.whatsapp.net','p@s.whatsapp.net','x',%d,0,'text','%s')`, past.Unix(), stored),
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		now  time.Time
+		want bool
+	}{
+		{"as of storage time", past.Add(time.Second), true},
+		{"a day later", past.Add(24 * time.Hour), false},
+	} {
+		got, err := store.IsLateCustomerOpener(context.Background(), "p@s.whatsapp.net", "pm", 10*time.Minute, c.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestIsFirstMessageInChat(t *testing.T) {
+	db, store := setupTestDB(t)
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO chats (jid, push_name, contact_name, last_message_time, is_group) VALUES ('f@s.whatsapp.net','T','T',0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	for n, want := range map[int]bool{1: true, 2: false, 5: false} {
+		if _, err := db.Exec(`DELETE FROM messages`); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < n; i++ {
+			if _, err := db.Exec(`INSERT INTO messages (id, chat_jid, sender_jid, text, timestamp, is_from_me, message_type)
+				VALUES (?, 'f@s.whatsapp.net', 'f@s.whatsapp.net', 'x', ?, 0, 'text')`, fmt.Sprintf("f%d", i), i); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := store.IsFirstMessageInChat(context.Background(), "f@s.whatsapp.net")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%d rows: got %v, want %v", n, got, want)
+		}
+	}
 }

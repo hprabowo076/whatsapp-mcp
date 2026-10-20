@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -390,23 +391,52 @@ func (s *MessageStore) scanMessages(rows *sql.Rows) ([]Message, error) {
 	return messages, rows.Err()
 }
 
-// IsLateCustomerOpener returns true when inbound message msgID is the chat's ONLY inbound message, was SENT
-// (WhatsApp timestamp) no later than every outbound message there, and it and every outbound row were stored
-// within `window`. That is the phone's auto-greeting stored BEFORE a late-decrypted customer message (an
+// lateOpenerMaxRows caps the chat size IsLateCustomerOpener will look at. The race chat is tiny when the late
+// customer message lands (10-19 12:00: the greeting plus that message); room is left for a multi-part greeting.
+// Anything bigger is an ongoing conversation, never this race — and is answered from the index alone.
+const lateOpenerMaxRows = 8
+
+// The two size probes. Index-only on idx_chat_timestamp — TestWebhookProbesAreIndexOnly plans these very strings.
+const (
+	firstMessageProbe = "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE chat_jid = ? LIMIT 2)"
+	chatSizeProbe     = "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE chat_jid = ? LIMIT ?)"
+)
+
+// greetingLeadTolerance: the phone's auto-greeting is stamped up to a few seconds BEFORE the customer message it
+// answers (1-5 s, 7 chats 2026-10-06..10-19). A CS-opened chat's fastest customer reply in the same 14 days was
+// 30 s. An outbound sent at most this long before the customer's message is the greeting, not a CS opener.
+const greetingLeadTolerance = 10 * time.Second
+
+// IsLateCustomerOpener returns true when inbound message msgID is the chat's ONLY inbound message, no outbound
+// there was SENT more than greetingLeadTolerance before it, and it and every outbound row were stored within
+// `window` before `now`. That is the phone's auto-greeting stored BEFORE a late-decrypted customer message (an
 // "Unavailable message" retry): IsFirstMessageInChat saw only the greeting, so the customer-opened chat never
 // reached the webhook (Bani, 2026-10-17 and 10-19). A chat CS opened (an outbound sent earlier) stays out.
-func (s *MessageStore) IsLateCustomerOpener(chatJID, msgID string, window time.Duration) (bool, error) {
-	since := fmt.Sprintf("-%d seconds", int(window.Seconds()))
+//
+// Cost is bounded: a chat with more than lateOpenerMaxRows rows is rejected by an index-only LIMIT probe before
+// any row is read, so a group or status@broadcast with 150k rows costs the same as an empty chat. (The 2026-10-20
+// version counted whole chats per inbound message and stalled event handling for up to 30 min.)
+func (s *MessageStore) IsLateCustomerOpener(ctx context.Context, chatJID, msgID string, window time.Duration, now time.Time) (bool, error) {
+	var rows int
+	if err := s.db.QueryRowContext(ctx, chatSizeProbe, chatJID, lateOpenerMaxRows+1).Scan(&rows); err != nil {
+		return false, err
+	}
+	if rows > lateOpenerMaxRows {
+		return false, nil
+	}
+
+	since := now.Add(-window).UTC().Format("2006-01-02 15:04:05")
+	lead := int64(greetingLeadTolerance / time.Second)
 	var self, inbound, outbound, disqualifying int
-	err := s.db.QueryRow(`
+	err := s.db.QueryRowContext(ctx, `
 		SELECT
-		  (SELECT COUNT(*) FROM messages WHERE id = ? AND chat_jid = ? AND is_from_me = 0 AND created_at >= datetime('now', ?)),
+		  (SELECT COUNT(*) FROM messages WHERE id = ? AND chat_jid = ? AND is_from_me = 0 AND created_at >= ?),
 		  (SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND is_from_me = 0),
 		  (SELECT COUNT(*) FROM messages WHERE chat_jid = ? AND is_from_me = 1),
 		  (SELECT COUNT(*) FROM messages o JOIN messages f ON f.id = ?
 		    WHERE o.chat_jid = ? AND o.is_from_me = 1
-		      AND (o.timestamp < f.timestamp OR o.created_at < datetime('now', ?)))`,
-		msgID, chatJID, since, chatJID, chatJID, msgID, chatJID, since,
+		      AND (o.timestamp < f.timestamp - ? OR o.created_at < ?))`,
+		msgID, chatJID, since, chatJID, chatJID, msgID, chatJID, lead, since,
 	).Scan(&self, &inbound, &outbound, &disqualifying)
 	if err != nil {
 		return false, err
@@ -417,12 +447,10 @@ func (s *MessageStore) IsLateCustomerOpener(chatJID, msgID string, window time.D
 // IsFirstMessageInChat returns true when the given chat has exactly one
 // message stored (either direction) — meaning this is the very first
 // interaction with that number. Used to gate webhook delivery to new chats only.
-func (s *MessageStore) IsFirstMessageInChat(chatJID string) (bool, error) {
+// LIMIT 2 keeps it to two index entries however big the chat (status@broadcast: 152k rows, 9.5 s cold unbounded).
+func (s *MessageStore) IsFirstMessageInChat(ctx context.Context, chatJID string) (bool, error) {
 	var count int
-	err := s.db.QueryRow(
-		"SELECT COUNT(*) FROM messages WHERE chat_jid = ?",
-		chatJID,
-	).Scan(&count)
+	err := s.db.QueryRowContext(ctx, firstMessageProbe, chatJID).Scan(&count)
 	if err != nil {
 		return false, err
 	}

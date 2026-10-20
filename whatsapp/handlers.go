@@ -479,22 +479,19 @@ func (c *Client) handleMessage(evt *events.Message) {
 		// Only emit for the very first message in a chat (either direction) —
 		// catches both customer-initiated and CS-initiated new conversations.
 		normalizedChatJID := c.normalizeJID(info.Chat)
-		isFirst, err := c.store.IsFirstMessageInChat(normalizedChatJID)
-		if err != nil {
-			c.log.Errorf("Failed to check first-message status for chat %s: %v", normalizedChatJID, err)
-		} else if !isFirst {
-			// The customer's first message can be stored AFTER the phone's auto-greeting (decrypt retry);
-			// the greeting took the first-message webhook as `message.sent`, so emit this one too.
-			if data.IsFromMe {
-				return
-			}
-			late, lerr := c.store.IsLateCustomerOpener(normalizedChatJID, data.MessageID, lateOpenerWindow)
-			if lerr != nil || !late {
-				if lerr != nil {
-					c.log.Errorf("Failed to check late-opener status for chat %s: %v", normalizedChatJID, lerr)
-				}
-				return
-			}
+		checkStart := time.Now()
+		emit, late, gerr := shouldEmitWebhook(ctx, c.store, normalizedChatJID, data.MessageID, data.IsFromMe, checkStart.UTC())
+		if took := time.Since(checkStart); took > slowWebhookCheck {
+			c.log.Warnf("slow first/late-opener check: chat=%s took=%s", normalizedChatJID, took)
+		}
+		if gerr != nil {
+			c.log.Errorf("Webhook gate failed for chat %s, not emitting: %v", normalizedChatJID, gerr)
+			return
+		}
+		if !emit {
+			return
+		}
+		if late {
 			c.log.Infof("Late customer opener in chat %s (stored after an auto-reply) — emitting webhook", normalizedChatJID)
 		}
 
