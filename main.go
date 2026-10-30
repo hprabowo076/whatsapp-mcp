@@ -44,7 +44,6 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mdp/qrterminal/v3"
-	"github.com/skip2/go-qrcode"
 )
 
 // TODO: cleanup main entry
@@ -100,6 +99,8 @@ func main() {
 	if err := paths.EnsureDataDirectories(); err != nil {
 		log.Fatal("Failed to create data directories:", err)
 	}
+
+	paths.RemoveQRFile(paths.QRCodePath) // a QR left by a crashed run is stale
 
 	// initialize database
 	db, err := storage.InitDB()
@@ -164,12 +165,18 @@ func main() {
 			if evt.Event == "code" {
 				fmt.Println("\nScan the QR code below:")
 				qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-				fmt.Println("\nQR Code also saved to qr.png")
-				qrcode.WriteFile(evt.Code, qrcode.Low, 256, paths.QRCodePath)
+				if err := paths.WriteQRFile(paths.QRCodePath, evt.Code); err != nil {
+					log.Println("Warning: could not write QR file:", err)
+				} else {
+					fmt.Println("\nQR Code also saved to", paths.QRCodePath)
+				}
 			} else {
 				log.Println("QR event:", evt.Event)
+				// success and timeout both end a pairing attempt: a QR must not outlive it.
+				paths.RemoveQRFile(paths.QRCodePath)
 			}
 		}
+		paths.RemoveQRFile(paths.QRCodePath) // channel closed
 	} else {
 		log.Println("Already logged in")
 
