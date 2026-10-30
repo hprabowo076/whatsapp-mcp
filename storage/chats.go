@@ -351,3 +351,36 @@ func (s *MessageStore) FindDirectChatsByContact(queryStr string, limit int) ([]C
 	}
 	return chats, rows.Err()
 }
+
+// SelfNamedDMChats returns DM chats whose push_name is exactly name, mapped to their push_names
+// entry ("" when none). Feeds repairSelfNamedChats: outgoing messages used to rename DMs to us.
+func (s *MessageStore) SelfNamedDMChats(name string) (map[string]string, error) {
+	rows, err := s.db.Query(`
+		SELECT c.jid, COALESCE(pn.push_name, '')
+		FROM chats c LEFT JOIN push_names pn ON pn.jid = c.jid
+		WHERE c.is_group = 0 AND c.push_name = ?`, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var jid, pn string
+		if err := rows.Scan(&jid, &pn); err != nil {
+			return nil, err
+		}
+		out[jid] = pn
+	}
+	return out, rows.Err()
+}
+
+// SetChatPushName sets a chat's push_name only while it still equals expected ("" stores NULL;
+// SaveChat's upsert can only add names). The guard keeps a name a live message wrote meanwhile.
+func (s *MessageStore) SetChatPushName(jid, expected, name string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE chats SET push_name = NULLIF(?, '') WHERE jid = ? AND push_name = ?`, name, jid, expected)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
