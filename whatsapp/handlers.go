@@ -85,7 +85,23 @@ type messageData struct {
 	MessageType string
 	PushName    string // sender's WhatsApp display name from message
 	IsGroup     bool
-	ReplyToID   string // ID of message being replied to or reacted to (for reactions/replies)
+	ReplyToID   string                // ID of message being replied to or reacted to (for reactions/replies)
+	Referral    *storage.ReferralInfo // CTWA ad referral, nil if none
+}
+
+// toStorageMessage builds the row for this message; callers pass the already-normalized JIDs.
+func (d messageData) toStorageMessage(chatJID, senderJID string) storage.Message {
+	return storage.Message{
+		ID:          d.MessageID,
+		ChatJID:     chatJID,
+		SenderJID:   senderJID,
+		Text:        d.Text,
+		Timestamp:   d.Timestamp,
+		IsFromMe:    d.IsFromMe,
+		MessageType: d.MessageType,
+		ReplyToID:   d.ReplyToID,
+		Referral:    d.Referral,
+	}
 }
 
 // getGroupInfoCached fetches group info with database caching to avoid excessive API calls.
@@ -199,16 +215,7 @@ func (c *Client) processMessageData(ctx context.Context, data messageData) error
 	}
 
 	// save message
-	msg := storage.Message{
-		ID:          data.MessageID,
-		ChatJID:     chatJID,
-		SenderJID:   senderJID,
-		Text:        data.Text,
-		Timestamp:   data.Timestamp,
-		IsFromMe:    data.IsFromMe,
-		MessageType: data.MessageType,
-		ReplyToID:   data.ReplyToID,
-	}
+	msg := data.toStorageMessage(chatJID, senderJID)
 
 	if err := c.store.SaveMessage(msg); err != nil {
 		c.log.Errorf("Failed to save message %s in chat %s: %v",
@@ -299,6 +306,7 @@ func (c *Client) parseHistoryMessage(chatJID types.JID, msg *waWeb.WebMessageInf
 			PushName:    pushName,
 			IsGroup:     chatJID.Server == "g.us",
 			ReplyToID:   replyToID,
+			Referral:    extractReferral(msg.GetMessage()),
 		}
 	}
 
@@ -354,6 +362,7 @@ func (c *Client) parseHistoryMessage(chatJID types.JID, msg *waWeb.WebMessageInf
 		MessageType: c.getMessageType(msg.GetMessage()),
 		PushName:    pushName,
 		IsGroup:     chatJID.Server == "g.us",
+		Referral:    extractReferral(msg.GetMessage()),
 	}
 }
 
@@ -426,6 +435,7 @@ func (c *Client) handleMessage(evt *events.Message) {
 		PushName:    info.PushName,
 		IsGroup:     info.Chat.Server == "g.us",
 		ReplyToID:   replyToID,
+		Referral:    extractReferral(evt.Message),
 	}
 
 	// skip saving poll-related messages
@@ -514,21 +524,11 @@ func (c *Client) handleMessage(evt *events.Message) {
 		}
 
 		msgWithNames := storage.MessageWithNames{
-			Message: storage.Message{
-				ID:          data.MessageID,
-				ChatJID:     c.normalizeJID(data.ChatJID),
-				SenderJID:   c.normalizeJID(data.SenderJID),
-				Text:        data.Text,
-				Timestamp:   data.Timestamp,
-				IsFromMe:    data.IsFromMe,
-				MessageType: data.MessageType,
-				ReplyToID:   data.ReplyToID,
-			},
+			Message:           data.toStorageMessage(c.normalizeJID(data.ChatJID), c.normalizeJID(data.SenderJID)),
 			ChatName:          chatName,
 			SenderPushName:    senderPushName,
 			SenderContactName: senderContactName,
 			MediaMetadata:     mediaMetadata,
-			Referral:          extractReferral(evt.Message),
 		}
 
 		// Emit webhook event (already non-blocking via worker queue)
@@ -702,16 +702,7 @@ func (c *Client) handleHistorySync(evt *events.HistorySync) {
 			}
 
 			// add message to batch
-			allMessages = append(allMessages, storage.Message{
-				ID:          msgData.MessageID,
-				ChatJID:     normalizedChatJID,
-				SenderJID:   normalizedSenderJID,
-				Text:        msgData.Text,
-				Timestamp:   msgData.Timestamp,
-				IsFromMe:    msgData.IsFromMe,
-				MessageType: msgData.MessageType,
-				ReplyToID:   msgData.ReplyToID,
-			})
+			allMessages = append(allMessages, msgData.toStorageMessage(normalizedChatJID, normalizedSenderJID))
 		}
 	}
 

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -17,11 +18,12 @@ type Message struct {
 	Timestamp   time.Time
 	IsFromMe    bool
 	MessageType string
-	ReplyToID   string // ID of the message this is replying to or reacting to (optional)
+	ReplyToID   string        // ID of the message this is replying to or reacting to (optional)
+	Referral    *ReferralInfo // CTWA ad referral (nil if none); stored as JSON in messages.referral
 }
 
 // ReferralInfo holds Click-to-WhatsApp (CTWA) ad referral metadata extracted from
-// ExternalAdReply ContextInfo. It is not persisted to the database.
+// ExternalAdReply ContextInfo. Persisted as JSON in messages.referral.
 type ReferralInfo struct {
 	CtwaClid   string `json:"ctwa_clid,omitempty"`
 	SourceID   string `json:"source_id,omitempty"`
@@ -37,7 +39,6 @@ type MessageWithNames struct {
 	SenderContactName string         // Current saved contact name (from chats table)
 	ChatName          string         // Current chat name (for display)
 	MediaMetadata     *MediaMetadata // Associated media metadata (null if no media)
-	Referral          *ReferralInfo  // CTWA ad referral metadata (null if no ad referral)
 }
 
 // MessageStore handles message operations on the database.
@@ -50,12 +51,24 @@ func NewMessageStore(db *sql.DB) *MessageStore {
 	return &MessageStore{db: db}
 }
 
+// referralJSON is the messages.referral value: JSON, or untyped nil (SQL NULL, never the string "null").
+func referralJSON(r *ReferralInfo) interface{} {
+	if r == nil {
+		return nil
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return nil // all-string struct, cannot fail
+	}
+	return string(b)
+}
+
 // SaveMessage saves a WhatsApp message to the database.
 func (s *MessageStore) SaveMessage(msg Message) error {
 	query := `
 	INSERT INTO messages
-	(id, chat_jid, sender_jid, text, timestamp, is_from_me, message_type, reply_to_id)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	(id, chat_jid, sender_jid, text, timestamp, is_from_me, message_type, reply_to_id, referral)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		chat_jid = excluded.chat_jid,
 		sender_jid = excluded.sender_jid,
@@ -63,7 +76,8 @@ func (s *MessageStore) SaveMessage(msg Message) error {
 		timestamp = excluded.timestamp,
 		is_from_me = excluded.is_from_me,
 		message_type = excluded.message_type,
-		reply_to_id = excluded.reply_to_id
+		reply_to_id = excluded.reply_to_id,
+		referral = COALESCE(excluded.referral, messages.referral)
 	`
 
 	// Use nil for empty reply_to_id
@@ -82,6 +96,7 @@ func (s *MessageStore) SaveMessage(msg Message) error {
 		msg.IsFromMe,
 		msg.MessageType,
 		replyToID,
+		referralJSON(msg.Referral),
 	)
 
 	if err != nil {
@@ -104,8 +119,8 @@ func (s *MessageStore) SaveBulk(messages []Message) error {
 
 	stmt, err := tx.Prepare(`
 	INSERT INTO messages
-	(id, chat_jid, sender_jid, text, timestamp, is_from_me, message_type, reply_to_id)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	(id, chat_jid, sender_jid, text, timestamp, is_from_me, message_type, reply_to_id, referral)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(id) DO UPDATE SET
 		chat_jid = excluded.chat_jid,
 		sender_jid = excluded.sender_jid,
@@ -113,7 +128,8 @@ func (s *MessageStore) SaveBulk(messages []Message) error {
 		timestamp = excluded.timestamp,
 		is_from_me = excluded.is_from_me,
 		message_type = excluded.message_type,
-		reply_to_id = excluded.reply_to_id
+		reply_to_id = excluded.reply_to_id,
+		referral = COALESCE(excluded.referral, messages.referral)
 	`)
 	if err != nil {
 		return err
@@ -137,6 +153,7 @@ func (s *MessageStore) SaveBulk(messages []Message) error {
 			msg.IsFromMe,
 			msg.MessageType,
 			replyToID,
+			referralJSON(msg.Referral),
 		)
 
 		if err != nil {
