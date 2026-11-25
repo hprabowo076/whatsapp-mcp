@@ -79,6 +79,7 @@ This server implements the full MCP specification with:
 | `get_community_info` | Inspect a community | Participants and settings |
 | `get_profile_picture` | Get one profile picture | Contact or group |
 | `get_contact_profile_pictures` | Get profile pictures in batch | Multiple contacts or groups |
+| `check_numbers` | Check numbers are on WhatsApp | Up to 50 per call, read-only |
 
 #### Prompts
 
