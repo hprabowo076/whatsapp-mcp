@@ -468,7 +468,7 @@ When a user taps a Meta ad with a "Message on WhatsApp" button, their first mess
 
 | Field | Description |
 |---|---|
-| `ctwa_clid` | Meta's click ID — use this for offline conversion attribution via Meta Conversions API |
+| `ctwa_clid` | Meta's click ID. Meta's Conversions API credits a CTWA ad with it only for a number on the WhatsApp Business Platform. This bridge runs the Business app, so the app uses it for its own attribution |
 | `source_id` | The ad ID that originated the conversation |
 | `source_type` | Ad placement type (e.g. `AD`) |
 | `source_url` | Destination URL of the ad |
